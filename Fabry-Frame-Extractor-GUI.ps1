@@ -1,6 +1,6 @@
 # Fabry-Frame-Extractor-GUI.ps1 - v2.5
 # Estrae frame da video con GUI Matrix
-# CUDA per upscale, sharpening delegato a Topaz, gestione spazi e bugfix
+# Rileva video anamorfici (SAR/DAR non standard) e corregge l'aspetto
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -10,6 +10,7 @@ Add-Type -AssemblyName System.Drawing
 # ============================================================
 $script:workDir = if ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
 $ffmpegPath = Join-Path $script:workDir "ffmpeg.exe"
+$ffprobePath = Join-Path $script:workDir "ffprobe.exe"
 
 function Initialize-FFmpeg {
     if (-not (Test-Path $ffmpegPath)) {
@@ -106,10 +107,56 @@ function Write-Log {
 }
 
 # ============================================================
+# RILEVAMENTO SAR/DAR
+# ============================================================
+function Get-VideoAspectInfo {
+    param([string]$VideoPath)
+    try {
+        $probeArgs = @(
+            "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=width,height,sample_aspect_ratio,display_aspect_ratio",
+            "-of", "default=noprint_wrappers=1",
+            $VideoPath
+        )
+        $probeOutput = & $ffprobePath @probeArgs 2>&1
+        $width = 0; $height = 0; $sar = "1:1"; $dar = ""
+        foreach ($line in $probeOutput) {
+            if ($line -match '^width=(\d+)') { $width = [int]$Matches[1] }
+            if ($line -match '^height=(\d+)') { $height = [int]$Matches[1] }
+            if ($line -match '^sample_aspect_ratio=(.+)') { $sar = $Matches[1].Trim() }
+            if ($line -match '^display_aspect_ratio=(.+)') { $dar = $Matches[1].Trim() }
+        }
+        return @{ Width = $width; Height = $height; SAR = $sar; DAR = $dar }
+    } catch {
+        return @{ Width = 0; Height = 0; SAR = "1:1"; DAR = "" }
+    }
+}
+
+function Test-IsClassicVideo {
+    param($AspectInfo)
+    $width = $AspectInfo.Width
+    $height = $AspectInfo.Height
+    $sar = $AspectInfo.SAR
+    $dar = $AspectInfo.DAR
+    
+    if ($sar -eq "1:1" -or $sar -eq "N/A") {
+        $expectedDar = [math]::Round($width / $height, 2)
+        if ($dar -eq "N/A" -or $dar -eq "") { return $true }
+        $darParts = $dar -split ':'
+        if ($darParts.Count -eq 2) {
+            $actualDar = [math]::Round([double]$darParts[0] / [double]$darParts[1], 2)
+            if ([math]::Abs($actualDar - $expectedDar) -lt 0.1) { return $true }
+        }
+    }
+    return $false
+}
+
+# ============================================================
 # UI MATRIX STYLE
 # ============================================================
 $form = New-Object System.Windows.Forms.Form
-$form.Text = "FABRY FRAME EXTRACTOR v2.5"
+$form.Text = "FABRY FRAME EXTRACTOR v3.0"
 $form.Size = New-Object System.Drawing.Size(680,780) 
 $form.StartPosition = "CenterScreen"
 $form.BackColor = [System.Drawing.Color]::Black
@@ -167,7 +214,7 @@ $comboColor = New-Object System.Windows.Forms.ComboBox; $comboColor.Location = N
 # --- Range Temporale ---
 $lblRange = New-Object System.Windows.Forms.Label; $lblRange.Text = "RANGE [START/END]:"; $lblRange.Location = New-Object System.Drawing.Point(20,280); $lblRange.Size = New-Object System.Drawing.Size(160,20); $lblRange.ForeColor = "Cyan"
 $txtStart = New-Object System.Windows.Forms.TextBox; $txtStart.Text = "00:00:00"; $txtStart.Location = New-Object System.Drawing.Point(180,280); $txtStart.Size = New-Object System.Drawing.Size(80,20); $txtStart.BackColor = "Black"; $txtStart.ForeColor = "Lime"
-$txtEnd = New-Object System.Windows.Forms.TextBox; $txtEnd.PlaceholderText = "EOF"; $txtEnd.Location = New-Object System.Drawing.Point(270,280); $txtEnd.Size = New-Object System.Drawing.Size(80,20); $txtEnd.BackColor = "Black"; $txtEnd.ForeColor = "Lime"
+$txtEnd = New-Object System.Windows.Forms.TextBox; $txtEnd.Location = New-Object System.Drawing.Point(270,280); $txtEnd.Size = New-Object System.Drawing.Size(80,20); $txtEnd.BackColor = "Black"; $txtEnd.ForeColor = "Lime"
 
 # --- Progress e Log ---
 $progressBar = New-Object System.Windows.Forms.ProgressBar; $progressBar.Location = New-Object System.Drawing.Point(20,320); $progressBar.Size = New-Object System.Drawing.Size(620,20); $progressBar.Minimum = 0; $progressBar.Maximum = 100
@@ -293,12 +340,23 @@ $btnStart.Add_Click({
         $txtLog.AppendText("[!] Processing: $(Split-Path $file -Leaf)`r`n")
         Write-Log "Processing: $file" "INFO"
 
+        # --- RILEVAMENTO SAR/DAR ---
+        $aspectInfo = Get-VideoAspectInfo -VideoPath $file
+        $isClassic = Test-IsClassicVideo -AspectInfo $aspectInfo
+        $txtLog.AppendText("[i] SAR: $($aspectInfo.SAR), DAR: $($aspectInfo.DAR), Res: $($aspectInfo.Width)x$($aspectInfo.Height)`r`n")
+        Write-Log "Aspect: SAR=$($aspectInfo.SAR), DAR=$($aspectInfo.DAR), Res=$($aspectInfo.Width)x$($aspectInfo.Height), Classic=$isClassic" "INFO"
+        if ($isClassic) {
+            $txtLog.AppendText("[i] Video classico: applico i filtri.`r`n")
+        } else {
+            $txtLog.AppendText("[i] Video anomalo: correggo l'aspetto.`r`n")
+        }
+
         $ffArgs = @()
         $ffArgs += "-err_detect"; $ffArgs += "ignore_err"
         $ffArgs += "-fflags"; $ffArgs += "+discardcorrupt"
         
         $useCuda = $chkCuda.Checked
-        if ($useCuda) {
+        if ($useCuda -and $isClassic) {
             $ffArgs += "-hwaccel"; $ffArgs += "cuda"
             $ffArgs += "-hwaccel_output_format"; $ffArgs += "cuda"
         }
@@ -308,52 +366,54 @@ $btnStart.Add_Click({
         $ffArgs += "-i"; $ffArgs += $file
         
         $vf = @()
-        if ($comboColor.SelectedItem -ne "Off") { 
-            if ($useCuda) { $vf += "hwdownload,format=yuv420p" }
-            $vf += $ColorBalanceMap[$comboColor.SelectedItem]
-        }
         
-               $sc = switch($comboResolution.SelectedItem) { "1920x1080 (1080p)" {"1920:-1"} "3840x2160 (4K)" {"3840:-1"} default {$null} }
-        if ($sc) {
-            if ($useCuda) { 
-                # 1. Upscale sulla GPU
-                $vf += "scale_cuda=$sc" 
-                # 2. Scarica dalla GPU alla CPU e converti nel formato giusto (nv12)
-                $vf += "hwdownload,format=nv12"
-                # 3. Converti in yuv420p per il salvataggio JPG
-                $vf += "format=yuv420p"
-            } else { 
-                $vf += "scale=$sc" 
+        if (-not $isClassic) {
+            # Video anomalo: filtro magico (sempre CPU, ignora CUDA)
+            $vf += "scale=trunc(iw*sar/2)*2:ih"
+            $vf += "setsar=1"
+            $vf += "scale=1080:1920:force_original_aspect_ratio=decrease"
+            $vf += "pad=1080:1920:(ow-iw)/2:(oh-ih)/2:black"
+            if ($chkInterval.Checked) { $vf += "fps=1/$($txtInterval.Text)" }
+        } else {
+            # Video classico: applica tutti i filtri (CUDA o CPU)
+            if ($comboColor.SelectedItem -ne "Off") { 
+                if ($useCuda) { $vf += "hwdownload,format=yuv420p" }
+                $vf += $ColorBalanceMap[$comboColor.SelectedItem]
             }
-        }
-        
-        if ($chkSharpen.Checked -and -not $useCuda) { $vf += "unsharp=$($txtSharpenParams.Text)" }
-        elseif ($chkSharpen.Checked -and $useCuda) { $txtLog.AppendText("[!] CUDA attivo: sharpening ignorato`r`n") }
-        
-        if ($chkInterval.Checked) { 
-            # Assicuriamoci che il formato sia yuv420p prima di applicare fps
-            if ($useCuda) {
-                # Se non abbiamo già scaricato il frame (es. nessun upscale), fallo ora
-                if ($vf -notcontains "hwdownload,format=nv12") {
+            
+            $sc = switch($comboResolution.SelectedItem) { "1920x1080 (1080p)" {"1920:-1"} "3840x2160 (4K)" {"3840:-1"} default {$null} }
+            if ($sc) {
+                if ($useCuda) { 
+                    $vf += "scale_cuda=$sc" 
                     $vf += "hwdownload,format=nv12"
+                    $vf += "format=yuv420p"
+                } else { 
+                    $vf += "scale=$sc" 
                 }
-                if ($vf -notcontains "format=yuv420p") {
+            }
+            
+            if ($chkSharpen.Checked -and -not $useCuda) { $vf += "unsharp=$($txtSharpenParams.Text)" }
+            elseif ($chkSharpen.Checked -and $useCuda) { $txtLog.AppendText("[!] CUDA attivo: sharpening ignorato`r`n") }
+            
+            if ($chkInterval.Checked) { 
+                if ($useCuda -and $vf -notcontains "format=yuv420p") {
+                    $vf += "hwdownload,format=nv12"
                     $vf += "format=yuv420p"
                 }
+                $vf += "fps=1/$($txtInterval.Text)" 
+            } elseif ($useCuda -and $vf -notcontains "format=yuv420p") {
+                $vf += "hwdownload,format=nv12"
+                $vf += "format=yuv420p"
             }
-            $vf += "fps=1/$($txtInterval.Text)" 
-        } elseif ($useCuda -and $vf -notcontains "format=yuv420p") {
-            # Se non c'è fps e non c'è upscale, ma c'è CUDA, dobbiamo comunque scaricare il frame per il JPG
-            $vf += "hwdownload,format=nv12"
-            $vf += "format=yuv420p"
         }
+        
         if ($vf.Count -gt 0) { $ffArgs += "-vf"; $ffArgs += ($vf -join ",") }
         
         $ffArgs += "-q:v"; $ffArgs += $txtQuality.Text
         $ffArgs += $outputPattern
         $ffArgs += "-y"
 
-        # Costruzione stringa argomenti a prova di bomba per spazi e CUDA
+        # Costruzione stringa argomenti a prova di bomba
         $argString = ""
         foreach ($a in $ffArgs) {
             if ($a -match '[\s\"]') {
