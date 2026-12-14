@@ -1,4 +1,4 @@
-# Fabry-Frame-Extractor-GUI.ps1 - v2.5
+# Fabry-Frame-Extractor-GUI.ps1 - v3.0
 # Estrae frame da video con GUI Matrix
 # Rileva video anamorfici (SAR/DAR non standard) e corregge l'aspetto
 
